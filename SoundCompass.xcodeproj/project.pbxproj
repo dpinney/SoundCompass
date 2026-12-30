@@ -4,6 +4,26 @@
     classes = {};
     objectVersion = 56;
     objects = {
+        000000000000000000000101 /* Host/Guide.swift */ = {
+            isa = PBXFileReference;
+            lastKnownFileType = sourcecode.swift;
+            path = Host/Guide.swift;
+            sourceTree = "<group>";
+        };
+        000000000000000000000111 /* Host/Guide.swift */ = {
+            isa = PBXBuildFile;
+            fileRef = 000000000000000000000101;
+        };
+        000000000000000000000100 /* Host/Dial.swift */ = {
+            isa = PBXFileReference;
+            lastKnownFileType = sourcecode.swift;
+            path = Host/Dial.swift;
+            sourceTree = "<group>";
+        };
+        000000000000000000000110 /* Host/Dial.swift */ = {
+            isa = PBXBuildFile;
+            fileRef = 000000000000000000000100;
+        };
 		000000000000000000000001 /* Host/SoundCompass.swift */ = {
 			isa = PBXFileReference;
 			lastKnownFileType = sourcecode.swift;
@@ -71,6 +91,8 @@
 			children = (
 				000000000000000000000001,
 				000000000000000000000002,
+				000000000000000000000101,
+				000000000000000000000100,
 				000000000000000000000003,
 				000000000000000000000004,
 				000000000000000000000005,
@@ -93,6 +115,8 @@
 			files = (
 				00000000000000000000000B,
 				00000000000000000000000C,
+				000000000000000000000111,
+				000000000000000000000110,
 				00000000000000000000000D,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

@@ -1,4 +1,5 @@
 import AVFAudio
+import Combine
 import SwiftUI
 
 @main
@@ -6,195 +7,397 @@ struct SoundCompassApp: App {
     var body: some Scene { WindowGroup { CompassView() } }
 }
 
+private struct Prompt {
+    let title: String
+    let detail: String
+    init(_ title: String, _ detail: String) { self.title = title; self.detail = detail }
+}
+
 struct CompassView: View {
     @StateObject private var model = Compass()
     @Environment(\.scenePhase) private var phase
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.openURL) private var openURL
 
-    private var markers: [Double] {
-        if let cue = model.cue { return cue.relative(to: model.heading.angle) }
-        if let peak = model.sweep.peak { return [wrap(peak - model.heading.angle)] }
-        return []
+    private var inlineControls: Bool { typeSize >= .xxLarge }
+    private var mode: ListeningMode { model.active ?? model.preference }
+    private var sweepMode: Bool { mode == .sweep }
+    private var pair: PairSearch { model.search }
+    private var canCheck: Bool { pair.first?.canCheck(at: model.heading) == true }
+    private var directions: String {
+        let labels = model.markers.map(side)
+        if labels.count == 2 && labels[0] == labels[1] { return "two areas " + labels[0] }
+        return labels.joined(separator: " or ")
+    }
+    private var level: Double? {
+        guard let frame = model.current else { return nil }
+        return sweepMode ? frame.steadyLevel ?? frame.level : frame.level
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("Sound Compass").font(.title2.bold())
-                Spacer()
-                Label(model.listening ? "Mic on" : "Mic off",
-                      systemImage: model.listening ? "mic.fill" : "mic.slash")
-                    .font(.subheadline.bold()).foregroundStyle(model.listening ? Color.orange : .secondary)
-            }
-            .padding()
-            ScrollView {
-                VStack(spacing: 16) {
-                    if let mode = model.active {
-                        let stereoStatus = model.cue == nil ? "Stereo · listening for a change" : "Stereo · direction held"
-                        Label(mode == .stereo ? stereoStatus : "Sweep · \(model.sweep.covered.count) of 12",
-                              systemImage: mode == .stereo ? "waveform" : "arrow.triangle.2.circlepath")
-                            .font(.subheadline.weight(.semibold))
-                    } else {
-                        Picker("Sound type", selection: $model.preference) {
-                            ForEach(ListeningMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        GeometryReader { frame in
+            let compact = frame.size.height < 710
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(spacing: compact ? 9 : 15) {
+                        header
+                        if model.active == nil { selector } else { status }
+                        if let note = model.note { alert(note) }
+                        if model.fallback && !model.frozen {
+                            alert("Rear stereo unavailable. Use a continuous sound for this sweep.")
                         }
-                        .pickerStyle(.segmented).disabled(model.starting)
+                        dial(in: frame.size)
+                        readout
+                        if model.demo { practiceControls }
+                        if model.listening || model.demo { meter }
+                        if inlineControls { controls }
                     }
-                    Dial(markers: markers, heading: model.heading.angle,
-                         covered: model.sweep.covered, live: model.listening)
-                        .aspectRatio(1, contentMode: .fit)
-                        .frame(maxWidth: 320)
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("Sound markers")
-                        .accessibilityValue(markers.isEmpty ? "No direction yet" : markers.map(side).joined(separator: " or "))
-                    Text(model.instruction)
-                        .font(.headline).multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if model.listening { meter }
-                    if let note = model.note {
-                        Text(note).font(.subheadline).foregroundStyle(.orange)
-                            .multilineTextAlignment(.center)
-                    }
-                    guide
+                    .frame(maxWidth: 510)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 12)
+                    .frame(maxWidth: .infinity)
                 }
-                .padding(.horizontal, 20).padding(.bottom, 15)
+                .scrollBounceBehavior(.basedOnSize)
+                if !inlineControls {
+                    controls.frame(maxWidth: 510)
+                        .padding(.horizontal, 20).padding(.vertical, compact ? 6 : 10)
+                }
             }
-            controls.padding(.horizontal, 20).padding(.vertical, 12)
         }
-        .background(Color(red: 0.065, green: 0.05, blue: 0.125).ignoresSafeArea())
+        .background(LinearGradient(colors: [Ink.bezel, Ink.base, Ink.base],
+                                   startPoint: .top, endPoint: .bottom).ignoresSafeArea())
         .preferredColorScheme(.dark)
-        .tint(Color(red: 0.7, green: 0.59, blue: 1))
+        .tint(Ink.violet)
+        .sheet(isPresented: $model.showingHelp) { Guide(model: model) }
         .onChange(of: phase) { _, next in
-            if next == .background && (model.listening || model.starting) {
-                model.stop("Listening stopped in the background.")
+            if next == .background && model.inUse {
+                model.stop("Session cleared when the app left the foreground.")
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notification in
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification).receive(on: DispatchQueue.main)) { notification in
             if let kind = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-               kind == AVAudioSession.InterruptionType.began.rawValue, model.listening {
+               kind == AVAudioSession.InterruptionType.began.rawValue, model.listening || model.starting {
                 model.stop("Audio interrupted. Start again when ready.")
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification).receive(on: DispatchQueue.main)) { _ in
             model.checkRoute()
         }
-        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.mediaServicesWereResetNotification)) { _ in
-            if model.listening { model.stop("Audio service restarted. Start again.") }
+        .onReceive(NotificationCenter.default.publisher(for: .AVAudioEngineConfigurationChange).receive(on: DispatchQueue.main)) { _ in
+            model.checkRoute()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.mediaServicesWereResetNotification).receive(on: DispatchQueue.main)) { _ in
+            if model.listening || model.starting { model.stop("Audio service restarted. Start again.") }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.mediaServicesWereLostNotification).receive(on: DispatchQueue.main)) { _ in
+            if model.listening || model.starting { model.stop("Audio service unavailable. Try again later.") }
+        }
+        .onChange(of: model.markers.count) { _, count in
+            if count > 0 { announce(count == 2 ? prompt.title + ". " + directions : prompt.title) }
+        }
+        .onChange(of: canCheck) { _, ready in
+            if ready && !model.frozen && pair.result == nil { announce("Hold still for the next beep.") }
+        }
+        .onChange(of: model.sweep.complete) { _, done in
+            if done && model.sweep.peak == nil { announce("Sweep complete. No distinct peak.") }
+        }
+        .onChange(of: model.note) { _, note in if let note { announce(note) } }
+    }
+
+    private func announce(_ message: String) {
+        if UIAccessibility.isVoiceOverRunning {
+            UIAccessibility.post(notification: .announcement, argument: message)
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            Text("Sound Compass")
+                .font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 0)
+            if !typeSize.isAccessibilitySize && model.active == nil {
+                Label("Mic off", systemImage: "mic.slash")
+                    .font(.caption.bold())
+                    .foregroundStyle(Ink.muted)
+                    .fixedSize()
+            }
+            Button { model.showingHelp = true } label: {
+                Image(systemName: "questionmark.circle").font(.title2)
+                    .frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("Field guide and settings")
+        }
+        .padding(.top, 4)
+    }
+
+    private var selector: some View {
+        HStack(spacing: 4) {
+            ForEach(ListeningMode.allCases, id: \.self) { option in
+                let selected = option == model.preference
+                Button { model.preference = option } label: {
+                    Label(option.rawValue, systemImage: option == .stereo ? "waveform" : "wave.3.right")
+                        .font(.subheadline.weight(.semibold))
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(selected ? Ink.base : Ink.muted)
+                        .padding(.horizontal, 6)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(selected ? Ink.violet : .clear, in: RoundedRectangle(cornerRadius: 12))
+                        .contentShape(Rectangle())
+                }
+                .accessibilityAddTraits(selected ? [.isSelected] : [])
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(model.starting)
+        .padding(4)
+        .background(Ink.base.opacity(0.78), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var status: some View {
+        let lead = model.demo ? "Demo · Mic off" : model.frozen ? "Held · Mic off" : sweepMode ? "Sweep · Mic on" : "Stereo · Mic on"
+        let stage = sweepMode ? "\(model.sweep.covered.count) of 12" :
+            pair.result != nil ? "2 of 2 cues" : pair.first != nil ? "1 of 2 cues" : "First cue"
+        return HStack {
+            Label(lead, systemImage: model.demo ? "play.circle" : model.frozen ? "pause.circle" : "waveform")
+            Spacer()
+            Text(stage).monospacedDigit()
+        }
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(model.demo || model.frozen ? Ink.violet : Ink.live)
+        .padding(.horizontal, 14)
+        .frame(minHeight: 44)
+        .background(Ink.base.opacity(0.65), in: RoundedRectangle(cornerRadius: 14))
+        .accessibilityElement(children: .combine)
+    }
+
+    private func alert(_ message: String) -> some View {
+        VStack(spacing: 2) {
+            Label(message, systemImage: "exclamationmark.circle")
+                .font(.subheadline.weight(.medium)).foregroundStyle(Ink.reading)
+            if model.showSettings {
+                Button("Open Settings") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                }
+                .frame(minHeight: 44)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func dial(in size: CGSize) -> some View {
+        let width = min(size.width - 36, max(198, size.height * (model.inUse ? 0.39 : 0.46)), 364)
+        let info = directions.isEmpty ? "No direction yet" : "Possible area, " + directions
+        return Dial(heading: model.heading, markers: model.markers, sweep: sweepMode ? model.sweep : nil,
+                    first: model.frozen ? nil : pair.first?.firstHeading,
+                    upright: model.active == nil || model.upright, level: level, description: info)
+            .frame(width: width, height: width)
+    }
+
+    private var prompt: Prompt {
+        if model.starting { return Prompt("Preparing the microphone", "Allow access to compare the built-in microphone levels.") }
+        guard model.active != nil else {
+            return sweepMode
+                ? Prompt("Trace a steady hum", "Hold your iPhone upright. Turn slowly in place to compare loudness in 12 directions.")
+                : Prompt("Find a repeating beep", "Hold your iPhone upright, screen toward you. Stay still for a beep, then turn to check the next one.")
+        }
+        if !model.upright { return Prompt("Hold your iPhone upright", "Face the screen toward you. Keep the microphones clear.") }
+        if model.frozen {
+            return Prompt(directions.isEmpty ? "No distinct peak" : directions.capitalized,
+                          "Microphone off. Turn in place to inspect the reading. Motion tracking is still on.")
+        }
+        if sweepMode { return sweepPrompt }
+        if pair.result != nil {
+            return Prompt("Likely " + directions, "Both readings point to this area. Check nearby surfaces for reflected sound.")
+        }
+        if model.current?.clipped == true { return Prompt("Input overloaded", "Move farther away and wait for another sound.") }
+        if model.moving { return Prompt("Hold still to listen", "Turning and handling noise can mask a short beep.") }
+        if !pair.gate.ready {
+            return Prompt("Checking the room", "Hold still for a moment while the background level settles.")
+        }
+        if let feedback = pair.feedback { return Prompt("Try another beep", feedback) }
+        guard let first = pair.first else {
+            return Prompt("Listening for a beep", "Stay still. For an audible sound that didn’t trigger, tap Mark now while it’s sounding.")
+        }
+        if canCheck {
+            return Prompt("Ready for the repeat", model.demo ? "Simulate the same beep again to compare the two readings." :
+                            "Hold still for the same beep. The next clear side will be checked against your first cue.")
+        }
+        let delta = wrap(model.heading - first.firstHeading)
+        let remaining = (delta < 0 ? -90.0 : 90.0) - delta
+        let angle = Int(abs(remaining).rounded())
+        let turn = remaining < 0 ? "left" : "right"
+        let suggestion = abs(delta) < 10 ? "Turn 90° either way." : "Turn \(turn) about \(angle)°."
+        return Prompt("First cue held", model.demo ? "Turn the virtual phone a quarter turn to test the two possible directions." :
+                        suggestion + " Aim the pointer into a dashed arc, then hold still.")
+    }
+
+    private var sweepPrompt: Prompt {
+        if model.sweep.complete {
+            if model.sweep.peak != nil {
+                let db = Int((model.sweep.contrast ?? 0).rounded())
+                return Prompt("Loudest " + directions, "About \(db) dB above the middle reading. Repeat from another spot to check for echoes.")
+            }
+            return Prompt("No distinct peak", "The loudest area didn’t stand out. Reset and try again with a steady sound.")
+        }
+        if model.demo {
+            return Prompt(model.simulating ? "Comparing levels" : "Try a full sweep",
+                          "Follow the twelve marks as a simulated hum grows louder and softer.")
+        }
+        if model.current?.clipped == true { return Prompt("Input overloaded", "Move away from the source and reset the sweep.") }
+        if model.moving { return Prompt("Slow down", "Take about 12 seconds for a full turn. Fast readings are skipped.") }
+        if let level, level <= -75 { return Prompt("Sound too faint", "Move a little closer to the hum, then reset the sweep.") }
+        let current = Sweep.index(model.heading)
+        if model.sweep.levels[current] == nil {
+            return Prompt("Hold for a moment", "Let this mark fill before moving to the next one.")
+        }
+        if model.sweep.covered.count >= 8, let delta = model.sweep.nextTurn(from: model.heading) {
+            let side = delta < 0 ? "left" : "right"
+            return Prompt("Turn \(side) about \(Int(abs(delta).rounded()))°", "Pause at the next open mark.")
+        }
+        return Prompt("Turn slowly in place", "Take about 12 seconds for a full turn. Keep the phone at the same height.")
+    }
+
+    private var readout: some View {
+        let text = prompt
+        return VStack(spacing: 7) {
+            Text(text.title)
+                .font(.title3.weight(.bold))
+                .foregroundStyle(!model.markers.isEmpty ? Ink.reading : .white)
+                .accessibilityAddTraits(.isHeader)
+            if model.markers.count == 2 && !model.frozen && model.upright {
+                Text(directions.prefix(1).uppercased() + directions.dropFirst()).font(.subheadline.bold()).foregroundStyle(Ink.reading)
+            }
+            Text(text.detail)
+                .font(.subheadline).foregroundStyle(Ink.muted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: 420)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var meter: some View {
+        let trigger = !sweepMode && pair.gate.ready && pair.result == nil ? pair.gate.threshold : nil
+        return VStack(spacing: 6) {
+            HStack {
+                Text(model.demo ? "Simulated level" : "Live level")
+                Spacer()
+                Text(level.map(db) ?? "—")
+            }
+            .font(.subheadline.bold())
+            .accessibilityElement(children: .combine)
+            LevelTrace(history: model.trail, threshold: trigger)
+            if let first = pair.first {
+                HStack {
+                    Text("First  " + db(first.level))
+                    Spacer()
+                    if let second = pair.second { Text("Repeat  " + db(second.level)) }
+                    else if let hz = first.tone { Text("Tone ≈ \(Int(hz.rounded())) Hz") }
+                }
+                .font(.caption)
+                .accessibilityElement(children: .combine)
+            } else if let trigger {
+                Text("Trigger  " + db(trigger) + (model.reverseChannels && !model.demo ? "  ·  L/R reversed" : ""))
+                    .font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .monospacedDigit()
+        .foregroundStyle(Ink.muted)
+        .padding(.vertical, 8).padding(.horizontal, 14)
+        .background(Ink.bezel.opacity(0.8), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var practiceControls: some View {
+        VStack(spacing: 2) {
+            HStack {
+                Image(systemName: "arrow.counterclockwise")
+                Slider(value: Binding(get: { model.heading }, set: { model.practiceHeading($0) }),
+                       in: -180...180, step: 5)
+                    .accessibilityLabel("Virtual phone rotation")
+                    .accessibilityValue("\(Int(model.heading)) degrees")
+                    .disabled(model.simulating)
+                Image(systemName: "arrow.clockwise")
+            }
+            .foregroundStyle(Ink.violet)
+            Text("Virtual turn  \(Int(model.heading.rounded()))°")
+                .font(.caption.monospacedDigit()).foregroundStyle(Ink.muted)
         }
     }
 
     private var controls: some View {
-        VStack(spacing: 12) {
-            if model.listening {
-                HStack {
-                    if model.active == .stereo && model.cue == nil {
-                        Button("Mark now", systemImage: "scope") { model.mark() }
-                            .disabled(!model.upright || model.current == nil)
+        VStack(spacing: 8) {
+            if model.demo {
+                if model.simulating {
+                    ProgressView(sweepMode ? "Sweeping" : "Turning").frame(minHeight: 53)
+                } else { demoAction }
+                action("End demo", "xmark.circle", nil) { model.stop() }
+            } else if model.frozen {
+                action("Clear result", "xmark.circle", Ink.violet) { model.stop() }
+            } else if model.listening {
+                HStack(spacing: 8) {
+                    if !sweepMode && pair.result == nil {
+                        action("Mark now", "scope", nil) { model.mark() }
+                            .disabled(!model.markEnabled).opacity(model.markEnabled ? 1 : 0.45)
                     }
-                    Button(model.active == .stereo ? "Listen again" : "Reset sweep", systemImage: "arrow.clockwise") {
-                        model.reset()
-                    }
+                    action(sweepMode ? "Reset sweep" : "Reset", "arrow.clockwise", nil) { model.reset() }
                 }
-                .buttonStyle(.bordered)
-            }
-            Button {
-                if model.listening || model.starting { model.stop() } else { model.start() }
-            } label: {
-                Label(model.listening ? "Stop microphone" : model.starting ? "Cancel" : "Start listening",
-                      systemImage: model.listening || model.starting ? "stop.fill" : "mic.fill")
-                    .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(model.listening || model.starting ? Color.red : Color.indigo)
-        }
-    }
-
-    private var meter: some View {
-        VStack(spacing: 6) {
-            let db = model.current?.level ?? -90
-            HStack {
-                Text("Live level")
-                Spacer()
-                Text("\(Int(max(-90, db).rounded())) dBFS").monospacedDigit()
-            }
-            .font(.caption).foregroundStyle(.secondary)
-            ProgressView(value: min(1, max(0, (db + 90) / 90)))
-                .accessibilityLabel("Microphone level")
-        }
-    }
-
-    private var guide: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if (model.active ?? model.preference) == .stereo {
-                Text("A sudden stereo imbalance holds two orange sectors. One sound cannot reliably distinguish front from back. Turn a quarter turn and listen again to narrow the search.")
+                action("Stop microphone", "stop.fill", Ink.stop) { model.finish() }
+                    .accessibilityHint(model.hasReading ? "Keep this result aligned using motion." : "End this search.")
+            } else if model.starting {
+                action("Cancel", "xmark", nil) { model.stop() }
             } else {
-                Text("Sweep compares loudness as you rotate. A brighter mark shows a sampled direction. A steady sound is essential. Reflections can move the apparent peak.")
+                action("Start listening", "mic.fill", Ink.violet) { model.start() }
+                action("Try silent demo", "play.circle", nil) { model.practice() }
+                Text("Audio stays on this iPhone. Nothing is saved.")
+                    .foregroundStyle(Ink.muted).font(.footnote)
+                    .multilineTextAlignment(.center)
             }
-            Text("Only a rough cue. No audio is saved or sent.")
         }
-        .font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func side(_ degrees: Double) -> String {
-        if abs(degrees) < 25 { return "ahead" }
-        if abs(degrees) > 155 { return "behind" }
-        return (abs(degrees) < 90 ? "front " : "back ") + (degrees < 0 ? "left" : "right")
-    }
-}
-
-struct Dial: View {
-    let markers: [Double]
-    let heading: Double
-    let covered: [Int]
-    let live: Bool
-
-    var body: some View {
-        ZStack {
-            Circle().fill(RadialGradient(colors: [.indigo.opacity(0.34), .indigo.opacity(0.09)],
-                                         center: .center, startRadius: 10, endRadius: 160))
-            Canvas { context, size in
-                let center = CGPoint(x: size.width / 2, y: size.height / 2)
-                let radius = min(size.width, size.height) * 0.49
-                func point(_ angle: Double, _ distance: Double) -> CGPoint {
-                    let rad = angle * .pi / 180
-                    return CGPoint(x: center.x + sin(rad) * distance * radius,
-                                   y: center.y - cos(rad) * distance * radius)
-                }
-                for i in 1...3 {
-                    let r = radius * CGFloat(i) / 3
-                    let box = CGRect(x: center.x - r, y: center.y - r, width: 2 * r, height: 2 * r)
-                    context.stroke(Path(ellipseIn: box), with: .color(.white.opacity(0.16)), lineWidth: 1)
-                }
-                for i in 0..<60 {
-                    let angle = Double(i * 6) - heading
-                    let major = i.isMultiple(of: 5)
-                    let sampled = major && covered.contains(i / 5)
-                    var line = Path()
-                    line.move(to: point(angle, major ? 0.89 : 0.95))
-                    line.addLine(to: point(angle, 0.99))
-                    context.stroke(line, with: .color(sampled ? .mint : .white.opacity(major ? 0.62 : 0.23)),
-                                   style: StrokeStyle(lineWidth: major ? 4 : 1, lineCap: .round))
-                }
-                for bearing in markers {
-                    var wedge = Path()
-                    wedge.move(to: center)
-                    wedge.addArc(center: center, radius: radius * 0.88,
-                                 startAngle: .degrees(bearing - 106), endAngle: .degrees(bearing - 74),
-                                 clockwise: false)
-                    wedge.closeSubpath()
-                    context.fill(wedge, with: .color(.orange.opacity(0.26)))
-                    var edge = Path()
-                    edge.addArc(center: center, radius: radius * 0.88,
-                                startAngle: .degrees(bearing - 106), endAngle: .degrees(bearing - 74),
-                                clockwise: false)
-                    context.stroke(edge, with: .color(.orange), style: StrokeStyle(lineWidth: 6, lineCap: .round))
-                }
-                for (name, angle) in [("Ahead", 0.0), ("R", 90.0), ("Behind", 180.0), ("L", 270.0)] {
-                    context.draw(Text(name).font(.caption.bold()).foregroundColor(.white), at: point(angle, 0.71))
-                }
+    @ViewBuilder private var demoAction: some View {
+        if model.sweep.complete || pair.result != nil {
+            action("Replay demo", "arrow.clockwise", Ink.violet) { model.reset() }
+        } else if sweepMode {
+            action("Run a sweep", "arrow.triangle.2.circlepath", Ink.violet) {
+                model.practiceTurn(reduceMotion: reduceMotion)
             }
-            Image(systemName: "location.north.fill")
-                .font(.system(size: 35, weight: .bold))
-                .foregroundStyle(live ? Color.mint : Color.secondary)
+        } else if canCheck {
+            action("Simulate another beep", "waveform", Ink.violet) { model.practiceBeep() }
+        } else {
+            action(model.heading == 0 ? "Turn 90°" : "Aim at 90°", "arrow.turn.up.right", Ink.violet) {
+                model.practiceTurn(reduceMotion: reduceMotion)
+            }
+        }
+    }
+
+    private func action(_ title: String, _ icon: String, _ color: Color?,
+                        run: @escaping () -> Void) -> some View {
+        Button(action: run) {
+            Label(title, systemImage: icon)
+                .font(.headline)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 8).padding(.vertical, 6)
+                .frame(maxWidth: .infinity, minHeight: color == nil ? 46 : 53)
+                .foregroundStyle(color == nil ? Ink.violet : Ink.base)
+                .background(color ?? Ink.bezel, in: RoundedRectangle(cornerRadius: 16))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func db(_ level: Double) -> String { "\(Int(max(-120, level).rounded())) dBFS" }
+
+    private func side(_ angle: Double) -> String {
+        switch Int((wrap(angle) / 45).rounded()) {
+        case 0: return "ahead"
+        case 1: return "ahead right"
+        case -1: return "ahead left"
+        case 2: return "to the right"
+        case -2: return "to the left"
+        case 3: return "behind right"
+        case -3: return "behind left"
+        default: return "behind"
         }
     }
 }
