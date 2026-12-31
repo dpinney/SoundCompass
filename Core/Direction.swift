@@ -350,3 +350,189 @@ enum Practice {
         return Frame(level: level, balance: 0, duration: 0.1, clipped: false)
     }
 }
+
+// An orientation-indexed level history, not simultaneous source separation.
+// Headings use the same session origin as Heading.angle. Nothing in the map
+// rotates when the phone turns. Only the renderer subtracts the live heading.
+struct SoundMap {
+    static let count = 24
+    static let lifetime = 45.0
+    private static let minimum = 0.24
+    private static let span = 360.0 / Double(count)
+
+    static func index(_ heading: Double) -> Int {
+        guard heading.isFinite else { return 0 }
+        return (Int(floor(wrap(heading) / span + 0.5)) + count) % count
+    }
+
+    static func bearing(_ index: Int) -> Double { wrap(Double(index % count) * span) }
+
+    private struct Sample {
+        let level: Double
+        let weight: Double
+    }
+
+    // Only the current visit needs raw scalars. A fresh visit replaces a
+    // sector once enough audio has arrived, even if the sound got quieter.
+    private var current: Int?
+    private var lastTime: Double?
+    private var samples: [Sample] = []
+    private var weight = 0.0
+    private var clock: Double?
+    private var observed = [Double?](repeating: nil, count: count)
+    private(set) var levels = [Double?](repeating: nil, count: count)
+    private(set) var peaks: [Int] = []
+    private(set) var leader: Int?
+    private(set) var contrast: Double?
+    var covered: [Int] { levels.indices.filter { levels[$0] != nil } }
+    var ages: [Double?] { observed.map { time in time.map { (clock ?? $0) - $0 } } }
+    var progress: [Double] {
+        levels.indices.map { i in
+            if levels[i] != nil { return 1 }
+            return current == i ? min(0.95, weight / Self.minimum) : 0
+        }
+    }
+
+    private mutating func leaveSector() {
+        current = nil
+        samples.removeAll(keepingCapacity: true)
+        weight = 0
+        lastTime = nil
+    }
+
+    // Call even while tilted or turning too quickly to collect new samples.
+    // Stop advancing time to inspect a deliberately held snapshot.
+    mutating func advance(to time: Double) {
+        guard time.isFinite, time >= (clock ?? time) else { return }
+        clock = time
+        if let lastTime, time - lastTime > 0.25 { leaveSector() }
+        var expired = false
+        for i in observed.indices {
+            guard let stamp = observed[i], time - stamp >= Self.lifetime else { continue }
+            levels[i] = nil
+            observed[i] = nil
+            expired = true
+        }
+        if expired { rank() }
+    }
+
+    mutating func add(_ frame: Frame, heading: Double, time: Double) {
+        guard time.isFinite, time >= (clock ?? time) else { return }
+        advance(to: time)
+        let level = frame.steadyLevel ?? frame.level
+        guard !frame.clipped, level.isFinite, level <= 0, frame.duration.isFinite,
+              frame.duration > 0, heading.isFinite else { leaveSector(); return }
+        let i = Self.index(heading)
+        if current != i { leaveSector(); current = i }
+        lastTime = time
+        // Cap a buffer's contribution so an isolated knock cannot win a vote.
+        let sample = Sample(level: level, weight: min(0.1, frame.duration))
+        samples.append(sample)
+        weight += sample.weight
+        while samples.count > 128 || weight - samples[0].weight >= 0.44 {
+            weight -= samples.removeFirst().weight
+        }
+        guard samples.count >= 3, weight >= Self.minimum else { return }
+        var middle = weight / 2
+        for value in samples.sorted(by: { $0.level < $1.level }) {
+            middle -= value.weight
+            if middle > 1e-9 { continue }
+            // Sustained silence invalidates a previous high reading. It is
+            // not a usable noise floor for computing directional contrast.
+            let result = value.level > -75 ? value.level : nil
+            observed[i] = result == nil ? nil : time
+            if result != levels[i] {
+                levels[i] = result
+                rank()
+            }
+            break
+        }
+    }
+
+    private static func distance(_ a: Int, _ b: Int) -> Int {
+        let gap = abs(a - b)
+        return min(gap, count - gap)
+    }
+
+    private mutating func rank() {
+        peaks = []
+        leader = nil
+        contrast = nil
+        let values = levels.compactMap { $0 }.sorted()
+        guard values.count >= 6, let top = values.last else { return }
+        let median = (values[(values.count - 1) / 2] + values[values.count / 2]) / 2
+        contrast = top - median
+        guard top - median >= 3, top > -62 else { return }
+
+        // Require both sides to have been measured. A rising edge at the
+        // frontier of a partial scan is not evidence of a local maximum.
+        let n = Self.count
+        let candidates = levels.indices.filter { i in
+            guard let level = levels[i], level > -62, level - median >= 3,
+                  let left = levels[(i + n - 1) % n], let right = levels[(i + 1) % n]
+            else { return false }
+            guard level >= max(left, right) else { return false }
+            let l = min(left, levels[(i + n - 2) % n] ?? left)
+            let r = min(right, levels[(i + 2) % n] ?? right)
+            return level - max(l, r) >= 0.5
+        }.sorted { levels[$0]! > levels[$1]! }
+        for i in candidates where peaks.allSatisfy({ Self.distance(i, $0) >= 4 }) {
+            peaks.append(i)
+            if peaks.count == 3 { break }
+        }
+        // Include unbracketed rivals in the veto. A missing neighbor must
+        // never make a tie or a louder observation elsewhere disappear.
+        guard let best = peaks.first, levels[best] == top else { return }
+        for i in levels.indices where Self.distance(i, best) >= 4 {
+            if let level = levels[i], top - level < 1.5 { return }
+        }
+        leader = best
+    }
+}
+
+extension Practice {
+    static func map(_ heading: Double) -> Frame {
+        let axis = cos((heading - 60) * .pi / 180)
+        let gain = axis >= 0 ? 19.0 : 12.0
+        let level = -51 + gain * pow(axis, 4)
+        return Frame(level: level, balance: 0, duration: 0.1, clipped: false)
+    }
+}
+
+// Motion and audio timestamps must share one monotonic clock in seconds.
+// An ineligible pose (tilted or turning too fast) breaks the interpolation chain.
+struct PointingHistory {
+    private static let window = 0.120
+    private struct Pose {
+        let time: Double
+        let heading: Double
+    }
+    private var poses = [Pose]()
+
+    mutating func record(time: Double, heading: Double, eligible: Bool) {
+        guard time.isFinite, time >= 0, heading.isFinite, eligible else {
+            poses.removeAll(keepingCapacity: true)
+            return
+        }
+        if let last = poses.last, time <= last.time || time > last.time + Self.window {
+            poses.removeAll(keepingCapacity: true)
+        }
+        // Keep one extra edge for interpolation at the cutoff. At 30 Hz
+        // this normally holds five poses. Cap memory even if the rate changes.
+        while poses.count >= 16 || (poses.count > 1 && poses[1].time < time - Self.window) {
+            poses.removeFirst()
+        }
+        poses.append(Pose(time: time, heading: wrap(heading)))
+    }
+
+    func facing(at time: Double) -> Double? {
+        guard time.isFinite, let last = poses.last, time >= last.time - Self.window,
+              time <= last.time + Self.window else { return nil }
+        // Audio may arrive before the next motion sample. Hold, never extrapolate.
+        if time >= last.time { return last.heading }
+        guard let i = poses.lastIndex(where: { $0.time <= time }) else { return nil }
+        let a = poses[i], b = poses[i + 1]
+        let fraction = (time - a.time) / (b.time - a.time)
+        return wrap(a.heading + fraction * wrap(b.heading - a.heading))
+    }
+}

@@ -3,11 +3,13 @@ import Foundation
 @main
 struct SignalTests {
     static func main() {
+        TimingTests.run()
         audio()
         calibration()
         turns()
         pairs()
         sweeps()
+        maps()
     }
 
     static func audio() {
@@ -207,5 +209,159 @@ struct SignalTests {
         partial.add(value(-22), heading: 0)
         precondition(partial.progress[0] > 0 && partial.progress[0] < 1 && partial.peak == nil)
         print("PASS partial and complete sweeps, demo, transient rejection, clipping, silence, weak, flat and competing peaks")
+    }
+}
+
+extension SignalTests {
+    static func maps() {
+        func value(_ level: Double, duration: Double = 0.1) -> Frame {
+            Frame(level: level, balance: 0, duration: duration, clipped: false)
+        }
+        struct Trial {
+            var field = SoundMap()
+            var time = 0.0
+            mutating func hear(_ frame: Frame, _ angle: Double) {
+                time += frame.duration
+                field.add(frame, heading: angle, time: time)
+            }
+            mutating func visit(_ angle: Double, _ level: Double) {
+                for _ in 0..<4 {
+                    hear(Frame(level: level, balance: 0, duration: 0.1, clipped: false), angle)
+                }
+            }
+        }
+
+        // Every possible label must rotate with the room across the seam.
+        for turn in -720...720 {
+            for i in 0..<SoundMap.count {
+                let bearing = SoundMap.bearing(i)
+                let local = wrap(bearing - Double(turn))
+                precondition(SoundMap.index(local + Double(turn)) == i)
+                precondition((-180..<180).contains(bearing))
+            }
+        }
+        precondition(SoundMap.index(-7.5) == 0 && SoundMap.index(7.5) == 1)
+        precondition(SoundMap.index(-179) == SoundMap.index(181))
+
+        var demo = Trial()
+        for i in 0..<24 {
+            let heading = SoundMap.bearing(i)
+            for _ in 0..<4 { demo.hear(Practice.map(heading), heading) }
+        }
+        precondition(demo.field.covered.count == 24 && demo.field.progress.allSatisfy { $0 == 1 })
+        precondition(demo.field.peaks == [4,16] && demo.field.leader == 4)
+        precondition(demo.field.levels[4] == -32 && demo.field.levels[16] == -39)
+        precondition(demo.field.ages[23] == 0 && demo.field.ages[0]! > 9)
+        precondition(wrap(SoundMap.bearing(demo.field.leader!) - 90) == -30)
+
+        // Variable callback sizes, forward and backward sweeps across north.
+        for dt in [1024.0 / 48000, 4096.0 / 44100, 0.1] {
+            for direction in [-1.0, 1.0] {
+                for offset in stride(from: -180, to: 180, by: 15) {
+                    var trial = Trial()
+                    for _ in 0..<Int(15.6 / dt) {
+                        let h = wrap(direction * 24 * trial.time - 7)
+                        let level = Practice.map(h - Double(offset)).level
+                        let frame = Frame(level: -1, balance: 0, duration: dt, clipped: false, steadyLevel: level)
+                        trial.hear(frame, h)
+                    }
+                    let expected = [60.0, -120.0].map { SoundMap.index($0 + Double(offset)) }
+                    precondition(trial.field.covered.count == 24 && trial.field.peaks == expected)
+                    precondition(trial.field.leader == expected[0])
+                }
+            }
+        }
+        print("PASS 24 room sectors, rotation and 144 bidirectional two-lobe scans with varied buffer lengths")
+
+        var partial = Trial()
+        partial.hear(value(-46), -60)
+        precondition(partial.field.covered.isEmpty && partial.field.progress[20] > 0)
+        partial.time += 0.4
+        partial.field.advance(to: partial.time)
+        precondition(partial.field.progress[20] == 0)
+        for i in -4...0 { partial.visit(Double(i * 15), i == 0 ? -26 : -45) }
+        precondition(partial.field.leader == nil)
+        partial.visit(15, -44)
+        precondition(partial.field.leader == 0 && partial.field.contrast == 19)
+        partial.visit(165, -21)
+        precondition(partial.field.leader == nil) // No neighbors at 165° yet.
+        partial.visit(150, -40)
+        partial.visit(180, -43)
+        precondition(partial.field.leader == 11 && partial.field.peaks == [11, 0])
+        partial.visit(165, -25)
+        precondition(partial.field.leader == nil && partial.field.peaks == [11, 0])
+        partial.visit(165, -26)
+        precondition(partial.field.leader == nil && Set(partial.field.peaks) == [0, 11])
+        partial.visit(165, -44)
+        precondition(partial.field.leader == 0 && partial.field.peaks == [0])
+        partial.visit(0, -115)
+        precondition(partial.field.leader == nil && partial.field.levels[0] == nil)
+
+        var flat = Trial(), spikes = Trial(), weak = Trial(), silence = Trial()
+        for i in 0..<24 {
+            let h = SoundMap.bearing(i)
+            flat.visit(h, -38)
+            weak.visit(h, i == 8 ? -64 : -71)
+            silence.visit(h, -120)
+            if i == 8 { spikes.hear(value(-3), h) }
+            spikes.visit(h, -48)
+        }
+        for t in [flat, spikes, weak, silence] {
+            precondition(t.field.peaks.isEmpty && t.field.leader == nil)
+        }
+        precondition(silence.field.covered.isEmpty && spikes.field.contrast == 0)
+        let old = demo.field.levels
+        demo.field.add(value(-16), heading: 30, time: -10)
+        demo.field.add(value(-16), heading: .infinity, time: demo.time)
+        demo.field.add(value(.nan), heading: 60, time: demo.time)
+        demo.field.add(value(-5, duration: .infinity), heading: 60, time: demo.time)
+        for _ in 0..<8 { demo.hear(Frame(level: -3, balance: 0, duration: 0.1, clipped: true), 60) }
+        precondition(demo.field.levels == old)
+        demo.field.advance(to: 47.1)
+        precondition(demo.field.levels[4] == nil && demo.field.ages[4] == nil && demo.field.leader == nil)
+        demo.field.advance(to: 48.2) // +60° lobe and its loud shoulders have all expired.
+        precondition(demo.field.leader == 16)
+        demo.field.advance(to: 55)
+        precondition(demo.field.covered.isEmpty && demo.field.leader == nil && demo.field.contrast == nil)
+        print("PASS partial coverage, changed winner, unmeasured flanks, ties, weak and flat maps, knocks, stale readings and expiry")
+    }
+}
+
+enum TimingTests {
+    static func run() {
+        var h = PointingHistory()
+        func expect(_ time: Double, _ angle: Double) {
+            guard let value = h.facing(at: time) else { preconditionFailure("Missing pose") }
+            precondition(abs(wrap(value - angle)) < 1e-7)
+        }
+        precondition(h.facing(at: 0) == nil)
+        h.record(time: 10, heading: 179, eligible: true)
+        h.record(time: 10.08, heading: -179, eligible: true)
+        expect(10, 179)
+        expect(10.04, 180)
+        expect(10.06, -179.5)
+        expect(10.10, -179)
+        precondition(h.facing(at: 9.99) == nil && h.facing(at: 10.201) == nil)
+        h.record(time: 10.16, heading: 179, eligible: true)
+        expect(10.12, 180)
+        precondition(h.facing(at: 10.03) == nil)
+        h.record(time: 10.18, heading: 175, eligible: false)
+        precondition(h.facing(at: 10.19) == nil)
+        h.record(time: 10.20, heading: 165, eligible: true)
+        precondition(h.facing(at: 10.19) == nil)
+        h.record(time: 10.40, heading: 160, eligible: true)
+        precondition(h.facing(at: 10.30) == nil)
+        h.record(time: 1, heading: 365, eligible: true)
+        expect(1, 5)
+        h.record(time: 1, heading: -2, eligible: true)
+        expect(1, -2)
+        h.record(time: 1.02, heading: .nan, eligible: true)
+        precondition(h.facing(at: 1.01) == nil && h.facing(at: .nan) == nil)
+        for i in 0...1000 {
+            let t = 100_000.0 + Double(i) / 30
+            h.record(time: t, heading: Double(i), eligible: true)
+            if i >= 3 { expect(t - 0.075, Double(i) - 2.25) }
+        }
+        print("PASS timed heading, both wrap directions, tilt and speed veto, stale data, gaps and clock resets")
     }
 }

@@ -22,6 +22,8 @@ struct CompassView: View {
 
     private var inlineControls: Bool { typeSize >= .xxLarge }
     private var mode: ListeningMode { model.active ?? model.preference }
+    private var mapMode: Bool { mode == .map }
+    private var map: SoundMap { model.soundMap }
     private var sweepMode: Bool { mode == .sweep }
     private var pair: PairSearch { model.search }
     private var canCheck: Bool { pair.first?.canCheck(at: model.heading) == true }
@@ -32,7 +34,7 @@ struct CompassView: View {
     }
     private var level: Double? {
         guard let frame = model.current else { return nil }
-        return sweepMode ? frame.steadyLevel ?? frame.level : frame.level
+        return mode != .stereo ? frame.steadyLevel ?? frame.level : frame.level
     }
 
     var body: some View {
@@ -40,7 +42,7 @@ struct CompassView: View {
             let compact = frame.size.height < 710
             VStack(spacing: 0) {
                 ScrollView {
-                    VStack(spacing: compact ? 9 : 15) {
+                    VStack(spacing: compact ? 8 : (mapMode && model.inUse ? 10 : 15)) {
                         header
                         if model.active == nil { selector } else { status }
                         if let note = model.note { alert(note) }
@@ -50,7 +52,8 @@ struct CompassView: View {
                         dial(in: frame.size)
                         readout
                         if model.demo { practiceControls }
-                        if model.listening || model.demo { meter }
+                        if mapMode && model.inUse && (model.upright || model.listening) { mapReadings }
+                        if !mapMode && (model.listening || model.demo) { meter }
                         if inlineControls { controls }
                     }
                     .frame(maxWidth: 510)
@@ -69,6 +72,19 @@ struct CompassView: View {
                                    startPoint: .top, endPoint: .bottom).ignoresSafeArea())
         .preferredColorScheme(.dark)
         .tint(Ink.violet)
+        #if targetEnvironment(simulator)
+        .onAppear {
+            // Exercise the shipping practice path with no mic or motion permissions.
+            if !model.inUse, CommandLine.arguments.contains("-previewSoundMap") {
+                model.preference = .map
+                model.practice()
+                let rotated = CommandLine.arguments.contains("-turnRight")
+                if rotated { model.practiceHeading(90) }
+                precondition(model.soundMap.covered.count == 24 && model.soundMap.peaks.count == 2)
+                precondition(model.mappedLeader == (rotated ? -30 : 60) && !model.listening)
+            }
+        }
+        #endif
         .sheet(isPresented: $model.showingHelp) { Guide(model: model) }
         .onChange(of: phase) { _, next in
             if next == .background && model.inUse {
@@ -94,7 +110,10 @@ struct CompassView: View {
             if model.listening || model.starting { model.stop("Audio service unavailable. Try again later.") }
         }
         .onChange(of: model.markers.count) { _, count in
-            if count > 0 { announce(count == 2 ? prompt.title + ". " + directions : prompt.title) }
+            if count > 0 && !mapMode { announce(count == 2 ? prompt.title + ". " + directions : prompt.title) }
+        }
+        .onChange(of: model.soundMap.covered.count == SoundMap.count) { _, full in
+            if full && mapMode { announce("Full turn measured. " + mapDescription) }
         }
         .onChange(of: canCheck) { _, ready in
             if ready && !model.frozen && pair.result == nil { announce("Hold still for the next beep.") }
@@ -132,15 +151,16 @@ struct CompassView: View {
     }
 
     private var selector: some View {
-        HStack(spacing: 4) {
+        let arrangement = typeSize >= .xxLarge ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 4))
+        return arrangement {
             ForEach(ListeningMode.allCases, id: \.self) { option in
                 let selected = option == model.preference
                 Button { model.preference = option } label: {
-                    Label(option.rawValue, systemImage: option == .stereo ? "waveform" : "wave.3.right")
+                    Text(option.rawValue)
                         .font(.subheadline.weight(.semibold))
                         .multilineTextAlignment(.center)
                         .foregroundStyle(selected ? Ink.base : Ink.muted)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, 2)
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .background(selected ? Ink.violet : .clear, in: RoundedRectangle(cornerRadius: 12))
                         .contentShape(Rectangle())
@@ -155,8 +175,8 @@ struct CompassView: View {
     }
 
     private var status: some View {
-        let lead = model.demo ? "Demo · Mic off" : model.frozen ? "Held · Mic off" : sweepMode ? "Sweep · Mic on" : "Stereo · Mic on"
-        let stage = sweepMode ? "\(model.sweep.covered.count) of 12" :
+        let lead = model.demo ? "Demo · Mic off" : model.frozen ? "Held · Mic off" : mapMode ? "Map · Mic on" : sweepMode ? "Sweep · Mic on" : "Stereo · Mic on"
+        let stage = mapMode ? "\(map.covered.count) of \(SoundMap.count)" : sweepMode ? "\(model.sweep.covered.count) of 12" :
             pair.result != nil ? "2 of 2 cues" : pair.first != nil ? "1 of 2 cues" : "First cue"
         return HStack {
             Label(lead, systemImage: model.demo ? "play.circle" : model.frozen ? "pause.circle" : "waveform")
@@ -186,22 +206,26 @@ struct CompassView: View {
     }
 
     private func dial(in size: CGSize) -> some View {
-        let width = min(size.width - 36, max(198, size.height * (model.inUse ? 0.39 : 0.46)), 364)
-        let info = directions.isEmpty ? "No direction yet" : "Possible area, " + directions
+        let width = min(size.width - 40, max(198, size.height * (model.inUse ? (mapMode ? (model.demo ? 0.368 : 0.405) : 0.39) : 0.46)), 364)
+        let info = mapMode ? mapDescription : directions.isEmpty ? "No direction yet" : "Possible area, " + directions
         return Dial(heading: model.heading, markers: model.markers, sweep: sweepMode ? model.sweep : nil,
                     first: model.frozen ? nil : pair.first?.firstHeading,
-                    upright: model.active == nil || model.upright, level: level, description: info)
+                    upright: model.active == nil || model.upright, level: level, description: info, map: mapMode ? map : nil)
             .frame(width: width, height: width)
     }
 
     private var prompt: Prompt {
         if model.starting { return Prompt("Preparing the microphone", "Allow access to compare the built-in microphone levels.") }
         guard model.active != nil else {
+            if mapMode {
+                return Prompt("Map the room", "Hold the phone upright, screen toward you. Turn slowly in place. Taller bars mean louder readings.")
+            }
             return sweepMode
                 ? Prompt("Trace a steady hum", "Hold your iPhone upright. Turn slowly in place to compare loudness in 12 directions.")
                 : Prompt("Find a repeating beep", "Hold your iPhone upright, screen toward you. Stay still for a beep, then turn to check the next one.")
         }
         if !model.upright { return Prompt("Hold your iPhone upright", "Face the screen toward you. Keep the microphones clear.") }
+        if mapMode { return mapPrompt }
         if model.frozen {
             return Prompt(directions.isEmpty ? "No distinct peak" : directions.capitalized,
                           "Microphone off. Turn in place to inspect the reading. Motion tracking is still on.")
@@ -230,6 +254,104 @@ struct CompassView: View {
         let suggestion = abs(delta) < 10 ? "Turn 90° either way." : "Turn \(turn) about \(angle)°."
         return Prompt("First cue held", model.demo ? "Turn the virtual phone a quarter turn to test the two possible directions." :
                         suggestion + " Aim the pointer into a dashed arc, then hold still.")
+    }
+
+    private func bearingLabel(_ i: Int) -> String {
+        let offset = wrap(SoundMap.bearing(i) - model.heading)
+        let degrees = Int(abs(offset).rounded())
+        if degrees <= 5 { return "Ahead" }
+        if degrees >= 175 { return "Behind" }
+        return "\(degrees)° " + (offset < 0 ? "left" : "right")
+    }
+
+    private var mapDescription: String {
+        let peaks = map.peaks.compactMap { i -> String? in
+            guard let v = map.levels[i] else { return nil }
+            return (i == map.leader ? "Strongest, " : "Peak, ") + bearingLabel(i) + ", " + db(v)
+        }
+        return (["\(map.covered.count) of \(SoundMap.count) directions measured"] + peaks).joined(separator: ". ")
+    }
+
+    private var mapPrompt: Prompt {
+        let count = map.covered.count
+        let complete = count == SoundMap.count
+        if model.demo {
+            return Prompt("Two simulated peaks", "Turn the virtual phone. Amber marks the stronger peak and the circle marks the other.")
+        }
+        if !model.frozen {
+            if model.moving { return Prompt("Slow down", "Take about 15 seconds for one turn. Fast turns are skipped.") }
+            if model.current?.clipped == true { return Prompt("Input overloaded", "Step back, reset the map and try again.") }
+            if let level, level <= -75 { return Prompt("Sound too faint", "Try a spot closer to the sound. Very quiet directions stay empty.") }
+        }
+        let title: String
+        if let i = map.leader { title = "Loudest · " + bearingLabel(i) }
+        else if map.peaks.count > 1 { title = "Several loud areas" }
+        else if complete || model.frozen { title = "No clear direction" }
+        else { title = count == 0 ? "Hold still for a moment" : "Turn slowly in place" }
+        if model.frozen {
+            return Prompt(title, "Mic off. Turn in place to compare the levels recorded at each angle.")
+        }
+        if !complete {
+            if count >= 16, let turn = map.levels.indices.filter({ map.levels[$0] == nil })
+                .map({ wrap(SoundMap.bearing($0) - model.heading) }).min(by: { abs($0) < abs($1) }) {
+                let n = Int((abs(turn) / 5).rounded()) * 5
+                let target = n < 10 ? "Hold here" : "Turn about \(n)° " + (turn < 0 ? "left" : "right")
+                return Prompt(title, target + " to fill an empty sector. The needle compares measured areas only.")
+            }
+            return Prompt(title, "Turn once over about 15 seconds. Keep the phone upright. Empty sectors haven’t been measured.")
+        }
+        if map.leader == nil {
+            return Prompt(title, "No single peak stands out. Revisit an area to update it, or hold the map to inspect it.")
+        }
+        return Prompt(title, "Amber points to the strongest reading. Revisit directions to update them. Older bars fade over 45 seconds.")
+    }
+
+    private var mapReadings: some View {
+        VStack(spacing: 6) {
+            if !model.frozen && !model.demo {
+                HStack {
+                    Text(model.directional ? "Rear cardioid" : "Level sweep · Direction uncertain")
+                    Spacer()
+                    Text(level.map(db) ?? "—")
+                }
+                .font(.caption.weight(.semibold)).foregroundStyle(Ink.muted)
+                .accessibilityElement(children: .combine)
+            }
+            if map.peaks.isEmpty && !model.frozen {
+                LevelTrace(history: model.trail, threshold: nil)
+            }
+            if model.upright {
+                ForEach(map.peaks, id: \.self) { i in
+                    if let measured = map.levels[i] {
+                        let isBest = i == map.leader
+                        HStack {
+                            Image(systemName: isBest ? "location.north.fill" : "circle")
+                                .rotationEffect(.degrees(wrap(SoundMap.bearing(i) - model.heading)))
+                                .frame(width: 19, height: 19)
+                                .accessibilityHidden(true)
+                            Text(bearingLabel(i))
+                            Spacer()
+                            Text(db(measured))
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(isBest ? Ink.reading : Ink.live)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("\(isBest ? "Strongest reading" : "Peak"), \(bearingLabel(i)), \(db(measured))")
+                    }
+                }
+                if (model.frozen || model.demo) && !map.covered.isEmpty {
+                    let ahead = map.levels[SoundMap.index(model.heading)]
+                    HStack {
+                        Text("Facing now")
+                        Spacer()
+                        Text(ahead.map(db) ?? "Unmeasured")
+                    }.font(.caption).foregroundStyle(Ink.muted)
+                    .accessibilityElement(children: .combine)
+                }
+            }
+        }
+        .monospacedDigit().padding(.vertical, 9).padding(.horizontal, 14)
+        .background(Ink.bezel.opacity(0.82), in: RoundedRectangle(cornerRadius: 16))
     }
 
     private var sweepPrompt: Prompt {
@@ -336,13 +458,13 @@ struct CompassView: View {
                 action("Clear result", "xmark.circle", Ink.violet) { model.stop() }
             } else if model.listening {
                 HStack(spacing: 8) {
-                    if !sweepMode && pair.result == nil {
+                    if mode == .stereo && pair.result == nil {
                         action("Mark now", "scope", nil) { model.mark() }
                             .disabled(!model.markEnabled).opacity(model.markEnabled ? 1 : 0.45)
                     }
-                    action(sweepMode ? "Reset sweep" : "Reset", "arrow.clockwise", nil) { model.reset() }
+                    action(mapMode ? "Reset map" : sweepMode ? "Reset sweep" : "Reset", "arrow.clockwise", nil) { model.reset() }
                 }
-                action("Stop microphone", "stop.fill", Ink.stop) { model.finish() }
+                action(mapMode && model.hasReading ? "Hold map · Mic off" : "Stop microphone", "stop.fill", Ink.stop) { model.finish() }
                     .accessibilityHint(model.hasReading ? "Keep this result aligned using motion." : "End this search.")
             } else if model.starting {
                 action("Cancel", "xmark", nil) { model.stop() }
@@ -357,7 +479,11 @@ struct CompassView: View {
     }
 
     @ViewBuilder private var demoAction: some View {
-        if model.sweep.complete || pair.result != nil {
+        if mapMode {
+            action("Turn 90° right", "arrow.turn.up.right", Ink.violet) {
+                model.practiceTurn(reduceMotion: reduceMotion)
+            }
+        } else if model.sweep.complete || pair.result != nil {
             action("Replay demo", "arrow.clockwise", Ink.violet) { model.reset() }
         } else if sweepMode {
             action("Run a sweep", "arrow.triangle.2.circlepath", Ink.violet) {

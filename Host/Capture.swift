@@ -4,6 +4,7 @@ import CoreMotion
 import Foundation
 
 enum ListeningMode: String, CaseIterable {
+    case map = "Sound map"
     case stereo = "Short sound"
     case sweep = "Steady hum"
 }
@@ -11,11 +12,22 @@ enum ListeningMode: String, CaseIterable {
 // Keep callback processing isolated from SwiftUI. Neither channel pointers
 // nor AVAudioPCMBuffer instances cross the audio callback boundary.
 private enum Meter {
+    // Tap time is the beginning of the audio buffer. Match its midpoint
+    // to a Core Motion sample, never to the UI's later rendering time.
+    private static func midpoint(_ when: AVAudioTime, _ frame: Frame) -> Double {
+        let now = ProcessInfo.processInfo.systemUptime
+        if when.isHostTimeValid {
+            let capture = AVAudioTime.seconds(forHostTime: when.hostTime) + frame.duration / 2
+            if capture.isFinite && abs(now - capture) < 0.8 { return capture }
+        }
+        return now - frame.duration / 2
+    }
+
     static func install(on input: AVAudioInputNode, format: AVAudioFormat,
-                        receive: @escaping @Sendable (Frame) -> Void) throws {
+                        receive: @escaping @Sendable (Frame, Double) -> Void) throws {
         #if compiler(>=6.4)
         if #available(iOS 27, *) {
-            try input.installAudioTap(onBus: 0, bufferSize: 1024, format: format) { pcm, _ in
+            try input.installAudioTap(onBus: 0, bufferSize: 1024, format: format) { pcm, when in
                 pcm.withUnsafeAudioBufferList { list in
                     let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: list))
                     guard !buffers.isEmpty, pcm.frameLength > 0,
@@ -23,19 +35,19 @@ private enum Meter {
                     let other = buffers.count > 1 ? buffers[1].mData?.assumingMemoryBound(to: Float.self) : nil
                     if let frame = Frame.analyze(left: first, right: other.map { UnsafePointer($0) },
                                                count: pcm.frameLength, stride: pcm.stride, rate: pcm.format.sampleRate) {
-                        receive(frame)
+                        receive(frame, midpoint(when, frame))
                     }
                 }
             }
             return
         }
         #endif
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { pcm, _ in
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { pcm, when in
             guard let data = pcm.floatChannelData else { return }
             let other = pcm.format.channelCount > 1 ? UnsafePointer(data[1]) : nil
             if let frame = Frame.analyze(left: data[0], right: other, count: Int(pcm.frameLength),
                                          stride: pcm.stride, rate: pcm.format.sampleRate) {
-                receive(frame)
+                receive(frame, midpoint(when, frame))
             }
         }
     }
@@ -43,7 +55,7 @@ private enum Meter {
 
 @MainActor
 final class Compass: ObservableObject {
-    @Published var preference: ListeningMode = .stereo
+    @Published var preference: ListeningMode = .map
     @Published var sensitivity: Sensitivity = .normal
     @Published var showingHelp = false
     @Published var reverseChannels = false
@@ -59,6 +71,11 @@ final class Compass: ObservableObject {
     @Published private(set) var trail = [Double]()
     @Published private(set) var search = PairSearch()
     @Published private(set) var sweep = Sweep()
+    @Published private(set) var soundMap = SoundMap()
+    @Published private(set) var directional = false
+    private var pointing = PointingHistory()
+    private var virtualTime = 0.0
+    private var lastMapTime = -Double.infinity
     @Published private(set) var note: String?
     @Published private(set) var showSettings = false
 
@@ -77,13 +94,17 @@ final class Compass: ObservableObject {
 
     var listening: Bool { active != nil && !demo && !frozen }
     var inUse: Bool { active != nil || starting }
-    var hasReading: Bool { search.first != nil || sweep.complete }
+    var hasReading: Bool { search.first != nil || sweep.complete || !soundMap.covered.isEmpty }
     var fallback: Bool { active == .sweep && preference == .stereo }
     var markEnabled: Bool {
         listening && active == .stereo && upright && !moving && freshFrame
             && search.canRead(at: heading) && current?.clipped == false
     }
+    var mappedLeader: Double? {
+        soundMap.leader.map { wrap(SoundMap.bearing($0) - heading) }
+    }
     var markers: [Double] {
+        if active == .map { return mappedLeader.map { [$0] } ?? [] }
         let directions = active == .sweep ? sweep.peak.map { [$0] } ?? [] : search.bearings
         return directions.map { wrap($0 - heading) }
     }
@@ -135,7 +156,7 @@ final class Compass: ObservableObject {
                 requested = true
             } catch { requested = false }
         }
-        if !requested, let source = back.first {
+        if !requested, let source = back.first(where: { $0.supportedPolarPatterns?.contains(.cardioid) == true }) ?? back.first {
             if source.supportedPolarPatterns?.contains(.cardioid) == true {
                 try? source.setPreferredPolarPattern(.cardioid)
             } else { try? source.setPreferredPolarPattern(nil) }
@@ -155,17 +176,19 @@ final class Compass: ObservableObject {
             stop("Unsupported input format. Disconnect audio accessories and retry.")
             return
         }
-        try Meter.install(on: input, format: format) { [weak self] frame in
+        try Meter.install(on: input, format: format) { [weak self] frame, stamp in
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.token == id, self.listening else { return }
                 self.audioCount += 1
-                self.hear(frame)
+                self.hear(frame, time: stamp)
             }
         }
         installed = true
         audio.prepare()
         try audio.start()
-        active = requested && format.channelCount == 2 && verifiedStereo ? .stereo : .sweep
+        active = preference == .map ? .map :
+            (requested && format.channelCount == 2 && verifiedStereo ? .stereo : .sweep)
+        directional = verifiedCardioid
         starting = false
         reset()
         motion.deviceMotionUpdateInterval = 1 / 30
@@ -190,7 +213,11 @@ final class Compass: ObservableObject {
             }
             self.heading = self.tracker.angle
             self.upright = self.tracker.upright
-            self.moving = self.tracker.speed > (self.active == .sweep ? 55 : 14)
+            self.moving = self.tracker.speed > (self.active == .stereo ? 14 : self.active == .map ? 40 : 55)
+            if self.active == .map && !self.frozen {
+                self.pointing.record(time: sample.timestamp, heading: self.heading,
+                                     eligible: self.upright && !self.moving)
+            }
             if !self.upright || self.moving {
                 self.freshFrame = false
                 if self.active == .stereo { self.search.pause() }
@@ -220,6 +247,11 @@ final class Compass: ObservableObject {
         }
     }
 
+    private var verifiedCardioid: Bool {
+        let source = session.currentRoute.inputs.first?.selectedDataSource
+        return source?.orientation == .back && source?.selectedPolarPattern == .cardioid
+    }
+
     private var verifiedStereo: Bool {
         let source = session.currentRoute.inputs.first?.selectedDataSource
         return source?.orientation == .back && source?.selectedPolarPattern == .stereo
@@ -229,24 +261,47 @@ final class Compass: ObservableObject {
     func checkRoute() {
         guard listening else { return }
         if session.currentRoute.inputs.first?.portType != .builtInMic
-            || (active == .stereo && !verifiedStereo) || engine?.isRunning != true {
+            || (active == .stereo && !verifiedStereo)
+            || (active == .map && directional != verifiedCardioid)
+            || engine?.isRunning != true {
             stop("The audio input changed. Check your audio route and start again.")
         }
     }
 
-    private func hear(_ frame: Frame) {
+    private func hear(_ frame: Frame, time stamp: Double? = nil) {
         let reading = (reverseChannels && !demo && active == .stereo)
             ? Frame(level: frame.level, balance: -frame.balance, duration: frame.duration,
                     clipped: frame.clipped, steadyLevel: frame.steadyLevel, tone: frame.tone)
             : frame
         current = reading
-        traceMax = max(traceMax, active == .sweep ? (frame.steadyLevel ?? frame.level) : frame.level)
+        traceMax = max(traceMax, active != .stereo ? (frame.steadyLevel ?? frame.level) : frame.level)
         traceTime += frame.duration
         if traceTime >= 0.075 {
             trail.append(traceMax)
             if trail.count > 48 { trail.removeFirst() }
             traceTime = 0
             traceMax = -120
+        }
+        if active == .map {
+            let at: Double
+            let facing: Double?
+            if demo {
+                virtualTime += frame.duration
+                at = virtualTime
+                facing = heading
+            } else {
+                guard let stamp, stamp.isFinite, stamp > lastMapTime else { return }
+                at = stamp
+                facing = pointing.facing(at: stamp)
+            }
+            lastMapTime = at
+            if let facing, upright && !moving {
+                soundMap.add(frame, heading: facing, time: at)
+            } else {
+                soundMap.advance(to: at)
+            }
+            if hasReading { note = nil }
+            return
         }
         guard upright else { return }
         freshFrame = !moving
@@ -273,10 +328,20 @@ final class Compass: ObservableObject {
         traceTime = 0
         search = PairSearch(sensitivity: sensitivity)
         sweep = Sweep()
+        soundMap = SoundMap()
+        pointing = PointingHistory()
+        lastMapTime = -Double.infinity
+        virtualTime = 0
         note = nil
         if demo {
             heading = 0
-            if active == .stereo { practiceBeep() }
+            if active == .map {
+                for i in 0..<SoundMap.count {
+                    heading = SoundMap.bearing(i)
+                    for _ in 0..<4 { hear(Practice.map(heading)) }
+                }
+                practiceHeading(0)
+            } else if active == .stereo { practiceBeep() }
             else { for _ in 0..<4 { hear(Practice.hum(0)) } }
         }
     }
@@ -300,15 +365,19 @@ final class Compass: ObservableObject {
     func practiceHeading(_ angle: Double) {
         guard demo, !simulating else { return }
         heading = angle
-        if active == .stereo { search.pause(); hear(Practice.quiet) }
+        if active == .map {
+            // Rotate the virtual phone against a held map without changing it.
+            current = Practice.map(angle)
+        } else if active == .stereo { search.pause(); hear(Practice.quiet) }
         else { for _ in 0..<4 { hear(Practice.hum(angle)) } }
     }
 
     func practiceTurn(reduceMotion: Bool) {
         guard demo, !simulating else { return }
+        let isMap = active == .map
         let isSweep = active == .sweep
         let start = heading
-        let delta = isSweep ? 360 : wrap(90 - start)
+        let delta = isMap ? 90.0 : isSweep ? 360 : wrap(90 - start)
         let steps = isSweep ? 72 : 18
         let interval: UInt64 = isSweep ? 70_000_000 : 33_000_000
         simulating = true
@@ -318,7 +387,8 @@ final class Compass: ObservableObject {
                 if !reduceMotion { try? await Task.sleep(nanoseconds: interval) }
                 guard !Task.isCancelled, let self, self.demo else { return }
                 self.heading = wrap(start + delta * Double(step) / Double(steps))
-                self.hear(isSweep ? Practice.hum(self.heading) : Practice.quiet)
+                if isMap { self.current = Practice.map(self.heading) }
+                else { self.hear(isSweep ? Practice.hum(self.heading) : Practice.quiet) }
             }
             self?.simulating = false
         }
@@ -350,6 +420,7 @@ final class Compass: ObservableObject {
         releaseAudio()
         starting = false
         active = nil
+        directional = false
         demo = false
         frozen = false
         upright = false

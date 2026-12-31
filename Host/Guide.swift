@@ -16,7 +16,13 @@ struct Guide: View {
                 }
                 Section("Before you listen") {
                     step("iphone", "Hold the phone upright", "Face the screen toward you. Keep the rear camera aimed into the room and leave the microphones clear.")
-                    step("figure.stand", "Stay in one spot", "Turn your whole body slowly. The arrow points ahead. The outer scale turns with the room.")
+                    step("figure.stand", "Stay in one spot", "Turn your whole body slowly. The white mark points ahead. The amber needle turns with the room.")
+                }
+                Section("Sound map") {
+                    step("rotate.right", "Scan a full circle", "Keep your feet in one place. Take about 15 seconds to turn all the way around. Each of the 24 bars shows the sound level when you faced that way. Empty directions still need a reading.")
+                    step("location.north.fill", "Follow the amber needle", "Taller bars are louder. Amber points to the strongest clear peak so far. Open circles mark other peaks. Close contenders can leave no single winner.")
+                    step("clock", "Revisit or hold", "Face a direction again to update its level. Live readings fade and expire after 45 seconds. Hold map turns off the microphone. Turn to compare the readings without changing them.")
+                    step("ear", "Check for changes", "The map compares readings taken at different times. Changes in volume and echoes can look like separate sources. Repeat in the opposite direction. Level sweep means the rear cardioid pattern was not confirmed, so treat direction with extra caution.")
                 }
                 Section("Short sound") {
                     step("waveform", "Give the room a moment", "Keep still while the app checks the background. Then wait for the beep. A sudden sound with a stronger left or right channel can leave two possible areas.")

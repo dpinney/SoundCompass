@@ -51,3 +51,15 @@ xcrun simctl ui "$device" appearance dark
 xcrun simctl ui "$device" content_size extra-extra-large
 check_screen dark 3
 echo 'PASS simulator launch and appearance changes'
+# Launch two fixtures from the app’s normal silent practice mode. The simulator
+# checks a complete map, two peaks, mic-off and 60° right becoming 30° left.
+xcrun simctl ui "$device" content_size large
+for turn in front right; do
+    args=(-previewSoundMap)
+    if [[ "$turn" == right ]]; then args+=(-turnRight); fi
+    launch=$(xcrun simctl launch --terminate-running-process "$device" "$BUNDLE_ID" "${args[@]}")
+    pid="${launch##* }"
+    echo "$launch"
+    check_screen "map-$turn" 5
+done
+echo 'PASS silent map and clockwise quarter turn'

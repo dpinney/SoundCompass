@@ -10,8 +10,8 @@ enum Ink {
     static let stop = Color(red: 1, green: 0.59, blue: 0.58)
 }
 
-// Clockwise angles increase from the top of the glass. Only the outer scale,
-// readings and sweep rotate. The fixed pointer always faces away from you.
+// Clockwise angles increase from the top. The phone faces up while all
+// readings stay fixed in the room's horizontal reference frame.
 struct Dial: View {
     let heading: Double
     let markers: [Double]
@@ -20,6 +20,7 @@ struct Dial: View {
     let upright: Bool
     let level: Double?
     let description: String
+    var map: SoundMap? = nil
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiate
 
     var body: some View {
@@ -28,13 +29,17 @@ struct Dial: View {
             let c = CGPoint(x: size.width / 2, y: size.height / 2)
             let drawing = Scale(center: c, radius: r)
             drawing.face(&context, heading: heading, sweep: sweep, differentiate: differentiate)
+            if let map {
+                drawing.polarChart(&context, map: map, heading: heading, level: level, differentiate: differentiate)
+                return
+            }
             if let first, markers.count == 2 {
                 drawing.targets(&context, start: wrap(first - heading))
             }
             for angle in markers {
                 drawing.sector(&context, at: angle, single: markers.count == 1)
             }
-            drawing.compass(&context, level: level)
+            drawing.compass(&context, level: level, locked: markers.count == 1 ? markers.first : nil)
         }
         .aspectRatio(1, contentMode: .fit)
         .opacity(upright ? 1 : 0.4)
@@ -147,26 +152,126 @@ struct Dial: View {
             ctx.fill(path, with: .radialGradient(beam, center: center, startRadius: 0, endRadius: radius * 0.85))
             ctx.stroke(arc(angle, width: width, at: 0.841), with: .color(Ink.reading),
                        style: StrokeStyle(lineWidth: radius * 0.048, lineCap: .round))
+            // The locked result gets a single needle instead of a candidate dot.
+            if single { return }
             ctx.stroke(line(point(angle, 0.26), point(angle, 0.84)), with: .color(Ink.reading),
-                       style: StrokeStyle(lineWidth: 1.5, dash: single ? [] : [3, 4]))
+                       style: StrokeStyle(lineWidth: 1.5, dash: [3, 4]))
             let marker = point(angle, 0.845)
             ctx.fill(circle(0.047, at: marker), with: .color(Ink.base))
             ctx.stroke(circle(0.038, at: marker), with: .color(Ink.reading), lineWidth: 2)
-            if single { ctx.fill(circle(0.024, at: marker), with: .color(Ink.reading)) }
         }
 
-        func compass(_ ctx: inout GraphicsContext, level: Double?) {
-            for (name, angle) in [("AHEAD", 0.0), ("R", 90.0), ("BEHIND", 180.0), ("L", 270.0)] {
-                let pos = point(angle, 0.635)
-                let text = Text(name).font(.system(size: radius * 0.084, weight: .bold, design: .rounded))
-                    .foregroundColor(.white)
-                let resolved = ctx.resolve(text)
-                let size = resolved.measure(in: CGSize(width: radius, height: radius))
-                let box = CGRect(x: pos.x - size.width / 2 - 5, y: pos.y - size.height / 2 - 2,
-                                 width: size.width + 10, height: size.height + 4)
-                ctx.fill(Path(roundedRect: box, cornerRadius: 6), with: .color(Ink.base.opacity(0.86)))
-                ctx.draw(resolved, at: pos)
+        func polarChart(_ ctx: inout GraphicsContext, map: SoundMap, heading: Double,
+                        level: Double?, differentiate: Bool) {
+            // Leave holes for unvisited headings. A minimum 8 dB plotting range
+            // keeps tiny differences in a nearly uniform room from looking large.
+            let levels = map.levels, ages = map.ages, progress = map.progress
+            let measured = levels.compactMap { $0 }
+            let floor = measured.min() ?? -75
+            let span = max(8, (measured.max() ?? floor) - floor)
+            let peaks = map.peaks, leader = map.leader
+            func angle(_ index: Int) -> Double { wrap(SoundMap.bearing(index) - heading) }
+            for i in levels.indices {
+                let a = angle(i)
+                let rail = arc(a, width: 12.5, at: 0.798)
+                guard let db = levels[i] else {
+                    ctx.stroke(rail, with: .color(Ink.violet.opacity(0.26)), lineWidth: radius * 0.032)
+                    if progress[i] > 0 {
+                        ctx.stroke(arc(a, width: 12.5 * progress[i], at: 0.798),
+                                   with: .color(Ink.violet), lineWidth: radius * 0.05)
+                    }
+                    continue
+                }
+                let value = (db - floor) / span
+                let inner = 0.286, outer = 0.36 + 0.432 * value
+                let tint = leader == i ? Ink.reading : Ink.live
+                let age = (ages[i] ?? 0) / SoundMap.lifetime
+                let fade = 1 - 0.68 * min(1, max(0, age * 2 - 1))
+                let gradient = Gradient(colors: [tint.opacity(0.12 * fade),
+                                                 tint.opacity((0.4 + 0.38 * value) * fade)])
+                let bar = arc(a, width: 12.5, at: (inner + outer) / 2)
+                ctx.stroke(bar, with: .radialGradient(gradient, center: center,
+                            startRadius: radius * inner, endRadius: radius * outer),
+                            lineWidth: radius * (outer - inner))
+                ctx.stroke(arc(a, width: 12.5, at: outer), with: .color(tint.opacity(fade)),
+                           lineWidth: radius * (differentiate ? 0.033 : 0.023))
             }
+            for index in peaks where index != leader {
+                let dot = point(angle(index), 0.777)
+                ctx.fill(circle(0.062, at: dot), with: .color(Ink.base))
+                ctx.stroke(circle(0.045, at: dot), with: .color(Ink.live), lineWidth: radius * 0.022)
+            }
+            labels(&ctx, onBezel: true)
+            if let leader {
+                let bearing = angle(leader)
+                needle(&ctx, toward: bearing)
+                ctx.fill(circle(0.255), with: .color(Ink.base))
+                ctx.stroke(circle(0.255), with: .color(Ink.reading.opacity(0.88)), lineWidth: 1.5)
+                let degrees = Int(abs(bearing).rounded())
+                let side = degrees <= 5 ? "AHEAD" : degrees >= 175 ? "BEHIND" : bearing < 0 ? "LEFT" : "RIGHT"
+                let value = Text("\(degrees)°")
+                    .font(.system(size: radius * 0.168, weight: .bold, design: .rounded))
+                    .monospacedDigit().foregroundColor(.white)
+                let label = Text(side).font(.system(size: radius * 0.085, weight: .bold))
+                    .foregroundColor(Ink.reading)
+                ctx.draw(value, at: point(0, 0.053))
+                ctx.draw(label, at: point(180, 0.115))
+            } else {
+                waveform(&ctx, level: level)
+            }
+        }
+
+        func labels(_ ctx: inout GraphicsContext, onBezel: Bool) {
+            for (name, angle) in [("AHEAD", 0.0), ("R", 90.0), ("BEHIND", 180.0), ("L", 270.0)] {
+                let pos = point(angle, onBezel ? 0.914 : 0.635)
+                let fontSize = max(8, radius * (onBezel ? 0.078 : 0.084))
+                let text = Text(name).font(.system(size: fontSize, weight: .bold, design: .rounded))
+                    .foregroundColor(.white)
+                let label = ctx.resolve(text)
+                let size = label.measure(in: CGSize(width: radius, height: radius))
+                let box = CGRect(x: pos.x - size.width / 2 - 4, y: pos.y - size.height / 2 - 1,
+                                 width: size.width + 8, height: size.height + 2)
+                ctx.fill(Path(roundedRect: box, cornerRadius: 5), with: .color(Ink.base))
+                ctx.draw(label, at: pos)
+            }
+            if onBezel {
+                ctx.stroke(arc(0, width: 12, at: 1.006), with: .color(.white),
+                           style: StrokeStyle(lineWidth: 3, lineCap: .round))
+            }
+        }
+
+        func needle(_ ctx: inout GraphicsContext, toward angle: Double) {
+            var arrow = Path()
+            arrow.move(to: point(angle, 0.831))
+            arrow.addLine(to: point(angle - 7.5, 0.61))
+            arrow.addLine(to: point(angle - 2, 0.643))
+            arrow.addLine(to: point(angle - 7, 0.236))
+            arrow.addLine(to: point(angle + 7, 0.236))
+            arrow.addLine(to: point(angle + 2, 0.643))
+            arrow.addLine(to: point(angle + 7.5, 0.61))
+            arrow.closeSubpath()
+            ctx.stroke(arrow, with: .color(Ink.base.opacity(0.91)),
+                       style: StrokeStyle(lineWidth: radius * 0.027, lineJoin: .round))
+            ctx.fill(arrow, with: .color(Ink.reading))
+        }
+
+        func compass(_ ctx: inout GraphicsContext, level: Double?, locked: Double?) {
+            labels(&ctx, onBezel: locked != nil)
+            if let locked {
+                needle(&ctx, toward: locked)
+            }
+            waveform(&ctx, level: level)
+            if locked != nil { return }
+            var arrow = Path()
+            arrow.move(to: point(0, 0.465))
+            arrow.addLine(to: point(16, 0.312))
+            arrow.addLine(to: point(0, 0.347))
+            arrow.addLine(to: point(-16, 0.312))
+            arrow.closeSubpath()
+            ctx.fill(arrow, with: .color(.white))
+        }
+
+        func waveform(_ ctx: inout GraphicsContext, level: Double?) {
             let accent = level == nil ? Ink.violet : Ink.live
             ctx.fill(circle(0.255), with: .color(Ink.base))
             ctx.stroke(circle(0.255), with: .color(accent.opacity(0.75)), lineWidth: 1.5)
@@ -177,13 +282,6 @@ struct Dial: View {
                 let stroke = line(.init(x: x, y: center.y - height), .init(x: x, y: center.y + height))
                 ctx.stroke(stroke, with: .color(accent), style: StrokeStyle(lineWidth: radius * 0.023, lineCap: .round))
             }
-            var arrow = Path()
-            arrow.move(to: point(0, 0.465))
-            arrow.addLine(to: point(16, 0.312))
-            arrow.addLine(to: point(0, 0.347))
-            arrow.addLine(to: point(-16, 0.312))
-            arrow.closeSubpath()
-            ctx.fill(arrow, with: .color(.white))
         }
     }
 }
